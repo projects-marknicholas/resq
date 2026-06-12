@@ -11,6 +11,29 @@ let totalIncidents = 0;
 let totalPages = 0;
 let currentIncident = null;
 let allIncidents = []; // Store all incidents for quick access
+/** Silent poll: skip re-render when API payload matches this signature. */
+let adminIncidentsListPollSignature = '';
+
+function fingerprintAdminIncidentPage(incidents, pagination) {
+    if (!Array.isArray(incidents)) return '';
+    const pag = pagination && typeof pagination === 'object'
+        ? `ti:${pagination.total_items ?? ''}|cp:${pagination.current_page ?? ''}|pp:${pagination.per_page ?? ''}`
+        : '';
+    const parts = incidents.map((inc) => {
+        const id = inc.incident_id ?? inc.id ?? '';
+        return [
+            id,
+            inc.status ?? '',
+            inc.updated_at ?? inc.created_at ?? '',
+            inc.severity_level ?? '',
+            String(inc.latitude ?? ''),
+            String(inc.longitude ?? ''),
+            (inc.description ?? '').slice(0, 120)
+        ].join('\u001f');
+    });
+    parts.sort();
+    return pag + '\u0000' + parts.join('\u0000');
+}
 
 // Leaflet Map variables
 let incidentMap = null;
@@ -334,6 +357,34 @@ function updatePagination(pagination) {
     }
 }
 
+function hasValidIncidentCoordinates(incident) {
+    const lat = parseFloat(incident.latitude);
+    const lng = parseFloat(incident.longitude);
+    if (Number.isNaN(lat) || Number.isNaN(lng)) return false;
+    return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+
+function getIncidentPhotoUrl(incident) {
+    const candidates = [
+        incident.photo_url,
+        incident.photo
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+        const raw = candidates[i];
+        if (raw === null || raw === undefined) continue;
+        const s = String(raw).trim();
+        if (!s || s === 'null' || s === 'undefined') continue;
+        return s;
+    }
+    return '';
+}
+
+function hasValidAdminResolutionPhoto(photo) {
+    if (photo === null || photo === undefined) return false;
+    const s = String(photo).trim();
+    return s !== '' && s !== 'null' && s !== 'undefined';
+}
+
 function viewIncidentDetails(index) {
     if (allIncidents[index]) {
         showIncidentModal(allIncidents[index]);
@@ -342,6 +393,12 @@ function viewIncidentDetails(index) {
 
 function showIncidentModal(incident) {
     currentIncident = incident;
+
+    if (incidentMap) {
+        incidentMap.remove();
+        incidentMap = null;
+        incidentMarker = null;
+    }
     
     const statusInfo = getStatusInfo(incident.status);
     const severityInfo = getSeverityInfo(incident.severity_level);
@@ -373,8 +430,8 @@ function showIncidentModal(incident) {
     // Location Information
     setTextContent('modalIncidentBarangay', incident.baranggay || 'N/A');
     
-    // Coordinates text display
-    if (incident.latitude && incident.longitude) {
+    // Coordinates text display (optional element in template)
+    if (hasValidIncidentCoordinates(incident)) {
         setTextContent('modalIncidentCoordinatesText', `${incident.latitude}, ${incident.longitude}`);
     } else {
         setTextContent('modalIncidentCoordinatesText', 'Coordinates not available');
@@ -403,45 +460,134 @@ function showIncidentModal(incident) {
         statusBadge.innerHTML = `<i class="fas ${statusInfo.icon}"></i> ${statusInfo.text}`;
     }
     
-    // Handle incident photo
+    // Handle incident photo (reporter or resolution proof from API)
     const photoSection = document.getElementById('incidentPhotoSection');
     const incidentPhoto = document.getElementById('incidentPhoto');
-    
-    if (photoSection && incidentPhoto) {
-        // Check for photo URL (it might be photo_url or photo in your data)
-        const photoUrl = incident.photo_url || incident.photo;
-        
+    const incidentPhotoEmpty = document.getElementById('incidentPhotoEmpty');
+    const photoUrl = getIncidentPhotoUrl(incident);
+    if (photoSection && incidentPhoto && incidentPhotoEmpty) {
         if (photoUrl) {
-            photoSection.classList.remove('hidden');
-            setImageSource('incidentPhoto', photoUrl, `Incident photo for ${incident.incident_type}`);
+            incidentPhoto.classList.remove('hidden');
+            incidentPhotoEmpty.classList.add('hidden');
+            setImageSource('incidentPhoto', photoUrl, `Incident photo for ${incident.incident_type || 'incident'}`);
         } else {
-            photoSection.classList.add('hidden');
+            incidentPhoto.classList.add('hidden');
+            incidentPhoto.removeAttribute('src');
+            incidentPhotoEmpty.classList.remove('hidden');
         }
     }
-    
-    // Initialize Leaflet Map if coordinates exist
-    if (incident.latitude && incident.longitude) {
-        initializeMap(incident.latitude, incident.longitude, incident.incident_type);
-    } else {
-        // Show message if no coordinates
-        const mapContainer = document.getElementById('incidentMap');
-        if (mapContainer) {
-            mapContainer.innerHTML = `
-                <div class="flex items-center justify-center h-full bg-slate-50 text-slate-500 rounded-lg">
+
+    const statusKey = String(incident.status || '').trim().toLowerCase();
+    const resolutionSection = document.getElementById('adminResolutionSection');
+    const resolutionMeta = document.getElementById('adminResolutionMeta');
+    const resolutionNotes = document.getElementById('adminResolutionNotes');
+    const resolutionEmptyHint = document.getElementById('adminResolutionEmptyHint');
+    const resolutionPhotoWrap = document.getElementById('adminResolutionPhotoWrap');
+    const resolutionProofPhoto = document.getElementById('adminResolutionProofPhoto');
+
+    if (resolutionSection && resolutionMeta && resolutionNotes && resolutionEmptyHint && resolutionPhotoWrap && resolutionProofPhoto) {
+        if (statusKey === 'resolved') {
+            resolutionSection.classList.remove('hidden');
+
+            const roleRaw = incident.resolved_by_role;
+            const roleLabel = roleRaw === 'agency'
+                ? 'Agency'
+                : (roleRaw === 'barangay' ? 'Barangay' : (roleRaw ? String(roleRaw) : ''));
+            const resolvedAtStr = incident.resolved_at ? formatDate(incident.resolved_at) : '';
+            const metaParts = [];
+            if (roleLabel) {
+                metaParts.push(`Resolved by: ${roleLabel}`);
+            }
+            if (resolvedAtStr && resolvedAtStr !== 'N/A') {
+                metaParts.push(`Completed: ${resolvedAtStr}`);
+            }
+            if (metaParts.length > 0) {
+                resolutionMeta.textContent = metaParts.join(' · ');
+                resolutionMeta.classList.remove('hidden');
+            } else {
+                resolutionMeta.textContent = '';
+                resolutionMeta.classList.add('hidden');
+            }
+
+            const notesTrimmed = incident.resolution_notes && String(incident.resolution_notes).trim()
+                ? String(incident.resolution_notes).trim()
+                : '';
+            if (notesTrimmed) {
+                resolutionNotes.textContent = notesTrimmed;
+                resolutionNotes.classList.remove('hidden');
+            } else {
+                resolutionNotes.textContent = '';
+                resolutionNotes.classList.add('hidden');
+            }
+
+            const proofUrl = hasValidAdminResolutionPhoto(incident.resolution_photo)
+                ? String(incident.resolution_photo).trim()
+                : '';
+            if (proofUrl) {
+                resolutionProofPhoto.src = proofUrl;
+                resolutionPhotoWrap.classList.remove('hidden');
+                resolutionProofPhoto.onerror = function () {
+                    resolutionPhotoWrap.classList.add('hidden');
+                    resolutionProofPhoto.removeAttribute('src');
+                };
+            } else {
+                resolutionPhotoWrap.classList.add('hidden');
+                resolutionProofPhoto.removeAttribute('src');
+            }
+
+            const hasAnyDetail = metaParts.length > 0 || notesTrimmed || proofUrl;
+            if (hasAnyDetail) {
+                resolutionEmptyHint.classList.add('hidden');
+            } else {
+                resolutionEmptyHint.classList.remove('hidden');
+            }
+        } else {
+            resolutionSection.classList.add('hidden');
+            resolutionMeta.classList.add('hidden');
+            resolutionMeta.textContent = '';
+            resolutionNotes.classList.add('hidden');
+            resolutionNotes.textContent = '';
+            resolutionEmptyHint.classList.add('hidden');
+            resolutionPhotoWrap.classList.add('hidden');
+            resolutionProofPhoto.removeAttribute('src');
+        }
+    }
+
+    // Show modal first so the map container has real dimensions for Leaflet
+    const modal = document.getElementById('incidentModal');
+    if (modal) {
+        modal.classList.remove('hidden');
+    }
+
+    const mapContainerEl = document.getElementById('incidentMap');
+    if (mapContainerEl) {
+        mapContainerEl.innerHTML = '';
+    }
+
+    requestAnimationFrame(() => {
+        setTimeout(() => {
+            const mapEl = document.getElementById('incidentMap');
+            if (!mapEl) return;
+            if (hasValidIncidentCoordinates(incident)) {
+                const lat = parseFloat(incident.latitude);
+                const lng = parseFloat(incident.longitude);
+                initializeMap(lat, lng, incident.incident_type);
+                if (incidentMap) {
+                    incidentMap.invalidateSize();
+                    incidentMap.setView([lat, lng], 16);
+                }
+            } else {
+                mapEl.innerHTML = `
+                <div class="flex items-center justify-center h-full min-h-[280px] bg-slate-50 text-slate-500 rounded-lg">
                     <div class="text-center p-4">
                         <i class="fas fa-map-marker-alt text-2xl mb-2"></i>
                         <p>No coordinates available</p>
                     </div>
                 </div>
             `;
-        }
-    }
-    
-    // Show modal
-    const modal = document.getElementById('incidentModal');
-    if (modal) {
-        modal.classList.remove('hidden');
-    }
+            }
+        }, 50);
+    });
 }
 
 // Leaflet Map initialization function
@@ -468,8 +614,8 @@ function initializeMap(latitude, longitude, title = 'Incident Location') {
             throw new Error('Invalid coordinates');
         }
         
-        // Initialize map
-        incidentMap = L.map('incidentMap').setView([lat, lng], 15);
+        // Initialize map (single default zoom control; do not add a second control)
+        incidentMap = L.map('incidentMap').setView([lat, lng], 16);
         
         // Add OpenStreetMap tiles
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -494,17 +640,6 @@ function initializeMap(latitude, longitude, title = 'Incident Location') {
             .addTo(incidentMap)
             .bindPopup(`<b>${title || 'Incident Location'}</b><br>Latitude: ${lat.toFixed(6)}<br>Longitude: ${lng.toFixed(6)}`)
             .openPopup();
-        
-        // Fit bounds to show marker properly
-        incidentMap.fitBounds([
-            [lat - 0.001, lng - 0.001],
-            [lat + 0.001, lng + 0.001]
-        ]);
-        
-        // Add zoom controls
-        L.control.zoom({
-            position: 'topright'
-        }).addTo(incidentMap);
         
     } catch (error) {
         console.error('Map initialization error:', error);
@@ -536,20 +671,31 @@ function closeIncidentModal() {
     currentIncident = null;
 }
 
-async function loadIncidents() {
+async function loadIncidents(options) {
+    const silent = Boolean(options && options.silent);
     try {
-        showLoading();
-        
+        if (!silent) {
+            showLoading();
+        }
+
         const data = await fetchIncidents(currentPage, currentLimit);
-        
+
         if (data.success) {
-            renderIncidents(data.data, data.pagination);
+            const rows = data.data || [];
+            const nextSig = fingerprintAdminIncidentPage(rows, data.pagination);
+            if (silent && nextSig === adminIncidentsListPollSignature) {
+                return;
+            }
+            adminIncidentsListPollSignature = nextSig;
+            renderIncidents(rows, data.pagination);
             showContent();
         } else {
             throw new Error(data.error || 'Failed to load incidents');
         }
     } catch (error) {
-        showError(error.message);
+        if (!silent) {
+            showError(error.message);
+        }
     }
 }
 
@@ -585,6 +731,7 @@ function showError(message) {
 
 function filterIncidents() {
     currentPage = 1;
+    adminIncidentsListPollSignature = '';
     currentFilters = {
         status: document.getElementById('statusFilter').value,
         severity: document.getElementById('severityFilter').value,
@@ -598,6 +745,9 @@ function filterIncidents() {
 async function initializePage() {
     try {
         await loadIncidents();
+        setInterval(function () {
+            loadIncidents({ silent: true });
+        }, 5000);
     } catch (error) {
         showError(error.message);
     }

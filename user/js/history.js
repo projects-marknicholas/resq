@@ -92,9 +92,187 @@ function formatDate(dateString) {
     });
 }
 
+/** Plain-text description for display and search (API may omit null). */
+function incidentDescription(incident) {
+    const raw = incident && incident.description;
+    if (raw === undefined || raw === null) return '';
+    return String(raw).trim();
+}
+
+/** Assigned response agency name when dispatch has set agency_id. */
+function agencyDisplayName(incident) {
+    const a = incident && incident.agency;
+    if (!a || typeof a !== 'object') return '';
+    const raw = a.agency_name;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return '';
+    return String(raw).trim();
+}
+
+function escapeHtml(text) {
+    if (text == null) return '';
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+function dispatcherSummaryLine(incident) {
+    const d = incident.dispatcher;
+    if (!d || typeof d !== 'object') return '—';
+    if (d.escalation_queue === true || String(d.dispatcher_id || '').trim() === '1') {
+        return 'Central dispatch queue (escalated)';
+    }
+    const name = d.name != null ? String(d.name).trim() : '';
+    if (name) return name;
+    if (d.dispatcher_id) return 'Dispatcher assigned';
+    return '—';
+}
+
+/** Same narrative as API routing_steps, built in-browser if the server omits it (older deploy). */
+function buildLocalRoutingSteps(incident) {
+    const steps = [];
+    const brgy = (incident.baranggay && incident.baranggay.baranggay_name)
+        ? String(incident.baranggay.baranggay_name).trim()
+        : '';
+    if (brgy) {
+        steps.push({
+            title: 'Routed to barangay',
+            detail: 'Your report was sent to ' + brgy + ' first so local responders can review it.',
+        });
+    }
+    const d = incident.dispatcher;
+    const dispatcherId = d && d.dispatcher_id != null ? String(d.dispatcher_id).trim() : '';
+    if (dispatcherId && dispatcherId !== '0') {
+        const isQueue = d.escalation_queue === true || dispatcherId === '1';
+        if (isQueue) {
+            steps.push({
+                title: 'Escalated to city / municipal dispatch',
+                detail: 'The barangay forwarded this case to the central dispatch queue for wider coordination.',
+            });
+        } else {
+            const name = (d.name && String(d.name).trim()) || '';
+            steps.push({
+                title: 'Dispatcher coordination',
+                detail: name
+                    ? ('Dispatcher coordinating routing: ' + name + '.')
+                    : 'A dispatcher is coordinating how this report is handled.',
+            });
+        }
+    }
+    const agency = agencyDisplayName(incident);
+    if (agency) {
+        const ag = incident.agency;
+        const type = (ag && ag.agency_type) ? String(ag.agency_type).trim() : '';
+        const suffix = type ? (' (' + type + ')') : '';
+        steps.push({
+            title: 'Response agency assigned',
+            detail: 'Dispatch assigned this report to ' + agency + suffix + '.',
+        });
+    }
+    return steps;
+}
+
+/** API may send an array; older proxies sometimes stringify JSON. */
+function coerceRoutingSteps(raw) {
+    if (raw == null) return [];
+    if (Array.isArray(raw)) {
+        return raw
+            .map((s) => {
+                if (!s || typeof s !== 'object') return null;
+                const title = s.title != null ? String(s.title) : '';
+                const detail = s.detail != null ? String(s.detail) : '';
+                if (!title && !detail) return null;
+                return { title: title || 'Update', detail: detail || '' };
+            })
+            .filter(Boolean);
+    }
+    if (typeof raw === 'string') {
+        try {
+            return coerceRoutingSteps(JSON.parse(raw));
+        } catch {
+            return [];
+        }
+    }
+    return [];
+}
+
+function fillModalDetailedSummarySection(incident) {
+    const factsEl = document.getElementById('modalSummaryKeyFacts');
+    const list = document.getElementById('modalRoutingSteps');
+    const empty = document.getElementById('modalRoutingEmpty');
+
+    if (!factsEl && !list) {
+        return;
+    }
+
+    let statusInfo;
+    let severityInfo;
+    let typeInfo;
+    try {
+        const status = getIncidentStatus(incident);
+        statusInfo = getStatusInfo(status);
+        severityInfo = getSeverityInfo(incident.severity_level);
+        typeInfo = getIncidentTypeInfo(incident.incident_type);
+    } catch (e) {
+        console.error('fillModalDetailedSummarySection:', e);
+        statusInfo = { text: String(incident.status || '—') };
+        severityInfo = { text: String(incident.severity_level || '—') };
+        typeInfo = { text: 'Incident' };
+    }
+
+    const agency = agencyDisplayName(incident);
+    const dispatchLine = dispatcherSummaryLine(incident);
+
+    const rows = [
+        ['Report ID', incident.incident_id != null ? String(incident.incident_id) : '—'],
+        ['Incident type', typeInfo.text || '—'],
+        ['Status', statusInfo.text || '—'],
+        ['Severity', severityInfo.text || '—'],
+        ['Barangay', (incident.baranggay && incident.baranggay.baranggay_name) ? String(incident.baranggay.baranggay_name) : '—'],
+        ['Dispatch', dispatchLine],
+        ['Response agency', agency || '—'],
+    ];
+
+    const rowsHtml = rows.map(([label, val]) => `
+        <div class="summary-fact-row">
+            <span class="summary-fact-label">${escapeHtml(label)}</span>
+            <span class="summary-fact-value">${escapeHtml(val)}</span>
+        </div>
+    `).join('');
+
+    if (factsEl) {
+        factsEl.innerHTML = rowsHtml;
+    } else {
+        console.warn('Detailed summary: .summary-key-facts container not found; redeploy history.html with modalSummaryKeyFacts.');
+    }
+
+    if (!list) {
+        return;
+    }
+
+    const apiSteps = coerceRoutingSteps(incident.routing_steps);
+    const steps = apiSteps.length > 0 ? apiSteps : buildLocalRoutingSteps(incident);
+
+    if (steps.length === 0) {
+        list.innerHTML = '';
+        if (empty) empty.classList.remove('hidden');
+        return;
+    }
+    if (empty) empty.classList.add('hidden');
+    list.innerHTML = steps.map((step) => `
+        <li class="pl-0">
+            <span class="routing-step-title">${escapeHtml(step.title)}</span>
+            <p class="routing-step-detail">${escapeHtml(step.detail)}</p>
+        </li>
+    `).join('');
+}
+
 // Get incident type icon and color
 // Get incident type icon and color
 function getIncidentTypeInfo(type) {
+    const raw = type === null || type === undefined ? '' : String(type).trim();
     const types = {
         'flood': { 
             icon: 'fa-water', 
@@ -155,7 +333,7 @@ function getIncidentTypeInfo(type) {
     };
     
     // If type is not provided, use 'other'
-    if (!type) {
+    if (!raw) {
         return types['other'] || { 
             icon: 'fa-ellipsis-h', 
             color: 'gray', 
@@ -166,7 +344,7 @@ function getIncidentTypeInfo(type) {
         };
     }
     
-    const typeKey = type.toLowerCase();
+    const typeKey = raw.toLowerCase();
     
     // Check if it's in our predefined types
     if (types[typeKey]) {
@@ -180,16 +358,15 @@ function getIncidentTypeInfo(type) {
         bgColor: 'bg-gray-100',
         textColor: 'text-gray-800',
         borderColor: 'border-gray-200',
-        text: formatIncidentTypeName(type)
+        text: formatIncidentTypeName(raw)
     };
 }
 
 // Helper function to format incident type name from snake_case to readable text
 function formatIncidentTypeName(type) {
-    if (!type) return 'Other Incident';
-    
-    // Convert snake_case to readable text
-    return type
+    if (type === null || type === undefined || type === '') return 'Other Incident';
+    const s = String(type);
+    return s
         .split('_')
         .map(word => word.charAt(0).toUpperCase() + word.slice(1))
         .join(' ');
@@ -221,6 +398,14 @@ function getStatusInfo(status) {
             textColor: 'text-green-800',
             borderColor: 'border-green-200',
             icon: 'fa-check-circle'
+        },
+        'dispatched': {
+            text: 'DISPATCHED',
+            color: 'orange',
+            bgColor: 'bg-orange-100',
+            textColor: 'text-orange-800',
+            borderColor: 'border-orange-200',
+            icon: 'fa-paper-plane'
         }
     };
     
@@ -250,6 +435,13 @@ function getSeverityInfo(severity) {
             textColor: 'text-red-800',
             borderColor: 'border-red-200',
             icon: 'fa-arrow-up'
+        },
+        'critical': {
+            text: 'Critical Severity',
+            bgColor: 'bg-red-200',
+            textColor: 'text-red-900',
+            borderColor: 'border-red-300',
+            icon: 'fa-exclamation'
         }
     };
     
@@ -270,32 +462,50 @@ function calculateStatus(incident) {
     return 'resolved';
 }
 
-// Create status progress bar
-function createStatusProgress(status) {
+function getStatusProgressCaption(statusRaw) {
+    const status = typeof statusRaw === 'string' ? statusRaw : 'pending';
+    const captions = {
+        pending:
+            'Your report is in the queue. Responders will review it soon.',
+        ongoing:
+            'This report is being handled. Agencies or responders are actively involved.',
+        resolved: 'This report is complete and marked resolved.'
+    };
+    return captions[status] || captions.pending;
+}
+
+// Create horizontal stepper (pending → ongoing → resolved)
+function createStatusProgress(statusRaw) {
+    const order = ['pending', 'ongoing', 'resolved'];
+    const mapped = typeof statusRaw === 'string' ? statusRaw : 'pending';
+    const idx = order.indexOf(mapped);
+    const currentIndex = idx >= 0 ? idx : 0;
+
     const steps = [
-        { id: 'pending', label: 'Pending', icon: 'fa-clock' },
-        { id: 'ongoing', label: 'Ongoing', icon: 'fa-spinner' },
-        { id: 'resolved', label: 'Resolved', icon: 'fa-check-circle' }
+        { id: 'pending', label: 'Pending', hint: 'Submitted', icon: 'fa-clock' },
+        { id: 'ongoing', label: 'Ongoing', hint: 'In progress', icon: 'fa-spinner' },
+        { id: 'resolved', label: 'Resolved', hint: 'Closed', icon: 'fa-circle-check' }
     ];
 
     let html = '';
     steps.forEach((step, index) => {
-        let stepClass = '';
-        if (step.id === status) {
-            stepClass = 'active';
-        } else if (
-            (status === 'ongoing' && step.id === 'pending') ||
-            (status === 'resolved' && (step.id === 'pending' || step.id === 'ongoing'))
-        ) {
-            stepClass = 'completed';
-        }
+        let stepKind = 'upcoming';
+        if (index < currentIndex) stepKind = 'completed';
+        else if (index === currentIndex) stepKind = 'active';
+
+        const currentAttr = stepKind === 'active' ? ' aria-current="step"' : '';
 
         html += `
-            <div class="status-step ${stepClass}">
-                <div class="status-dot">
-                    <i class="fas ${step.icon}"></i>
+            <div class="status-step ${stepKind}" role="listitem" data-phase="${step.id}">
+                <div class="status-dot"${currentAttr}>
+                    <span class="status-dot-inner">
+                        <i class="fas ${step.icon}" aria-hidden="true"></i>
+                    </span>
                 </div>
-                <span class="status-label">${step.label}</span>
+                <div class="status-step-text">
+                    <span class="status-label">${step.label}</span>
+                    <span class="status-step-hint">${step.hint}</span>
+                </div>
             </div>
         `;
     });
@@ -343,6 +553,12 @@ function initIncidentMap(lat, lng) {
             .addTo(incidentMap)
             .bindPopup('Incident Location')
             .openPopup();
+
+        setTimeout(() => {
+            if (incidentMap) {
+                incidentMap.invalidateSize();
+            }
+        }, 250);
     } catch (error) {
         console.error('Error initializing map:', error);
     }
@@ -385,14 +601,20 @@ function renderIncidents(incidents) {
         
         incidentsByMonth[monthYear].forEach(incident => {
             const typeInfo = getIncidentTypeInfo(incident.incident_type);
-            const status = getIncidentStatus(incident.status);
+            const status = getIncidentStatus(incident);
             const statusInfo = getStatusInfo(incident.status);
             const severityInfo = getSeverityInfo(incident.severity_level);
             const hasPhoto = hasValidPhoto(incident.photo);
             const isRated = incident.user_rated || false;
+            const resolutionProofUrl = hasValidPhoto(incident.resolution_photo)
+                ? String(incident.resolution_photo).trim()
+                : '';
+            const descLower = incidentDescription(incident).toLowerCase();
+            const agencyLower = agencyDisplayName(incident).toLowerCase();
+            const searchBlob = `${descLower} ${incident.incident_type.toLowerCase()} ${(incident.baranggay?.baranggay_name || '').toLowerCase()} ${agencyLower}`;
             
             html += `
-                <div class="report-card bg-white rounded-lg shadow-sm overflow-hidden border-l-4 ${statusInfo.borderColor}" data-status="${status}" data-search="${incident.description.toLowerCase()} ${incident.incident_type.toLowerCase()}">
+                <div class="report-card bg-white rounded-lg shadow-sm overflow-hidden border-l-4 ${statusInfo.borderColor}" data-status="${status}" data-search="${searchBlob.replace(/"/g, '')}">
                     <div class="p-4">
                         <div class="flex items-start justify-between mb-3">
                             <div class="min-w-0 flex-1">
@@ -407,7 +629,7 @@ function renderIncidents(incidents) {
                                         ${severityInfo.text}
                                     </span>
                                 </div>
-                                <p class="text-xs text-gray-500">${formatDate(incident.created_at)} ${incident.status === 'resolved' ? ` - Resolved by: ${incident.agency?.agency_name || `Brgy. ${incident.baranggay?.baranggay_name}` || 'Unknown'}` : ''}</p>
+                                <p class="text-xs text-gray-500">${formatDate(incident.created_at)} ${incident.status === 'resolved' ? ` - Resolved by: ${agencyDisplayName(incident) || (incident.baranggay?.baranggay_name ? 'Brgy. ' + incident.baranggay.baranggay_name : 'Unknown')}` : ''}</p>
                             </div>
                             <button class="text-blue-600 hover:text-blue-700 flex-shrink-0 ml-2">
                                 <i class="fas fa-chevron-right"></i>
@@ -420,7 +642,7 @@ function renderIncidents(incidents) {
                             </div>
                             <div class="min-w-0 flex-1">
                                 <h3 class="font-semibold text-gray-900 mb-1 truncate">${typeInfo.text} - ${incident.baranggay?.baranggay_name || 'Unknown Location'}</h3>
-                                <p class="text-sm text-gray-600 mb-2 line-clamp-2">${incident.description}</p>
+                                <p class="text-sm text-gray-600 mb-2 line-clamp-2">${incidentDescription(incident) || 'No description provided'}</p>
                                 
                                 ${hasPhoto ? `
                                     <div class="mb-2">
@@ -430,6 +652,19 @@ function renderIncidents(incidents) {
                                             </div>
                                         </div>
                                     </div>
+                                ` : ''}
+                                ${resolutionProofUrl ? `
+                                    <div class="mb-2">
+                                        <p class="text-xs font-medium text-gray-700 mb-1"><i class="fas fa-check-circle text-green-600 mr-1"></i>Proof of response</p>
+                                        <div class="image-gallery">
+                                            <div class="image-item" onclick='previewImage(${JSON.stringify(resolutionProofUrl)}, ${JSON.stringify([resolutionProofUrl])})'>
+                                                <img src="${resolutionProofUrl}" alt="Resolution proof" class="rounded border border-green-200" onerror="this.style.display='none'">
+                                            </div>
+                                        </div>
+                                    </div>
+                                ` : ''}
+                                ${incident.resolution_notes && String(incident.resolution_notes).trim() ? `
+                                    <p class="text-xs text-gray-600 mb-2 line-clamp-2"><span class="font-medium text-gray-700">Resolution notes:</span> ${String(incident.resolution_notes).trim()}</p>
                                 ` : ''}
                                 
                                 <div class="flex flex-wrap gap-3 text-xs text-gray-500">
@@ -441,6 +676,12 @@ function renderIncidents(incidents) {
                                         <i class="fas fa-exclamation-triangle flex-shrink-0"></i>
                                         ${incident.severity_level.toUpperCase()} severity
                                     </span>
+                                    ${agencyDisplayName(incident) ? `
+                                    <span class="flex items-center gap-1 truncate" title="Assigned response agency">
+                                        <i class="fas fa-truck-medical flex-shrink-0"></i>
+                                        ${agencyDisplayName(incident)}
+                                    </span>
+                                    ` : ''}
                                 </div>
                             </div>
                         </div>
@@ -488,7 +729,7 @@ function renderIncidents(incidents) {
 
 // Show incident details modal
 function showIncidentModal(incidentId) {
-    const incident = allIncidents.find(inc => inc.incident_id === incidentId);
+    const incident = allIncidents.find((inc) => String(inc.incident_id) === String(incidentId));
     if (!incident) {
         console.error('Incident not found:', incidentId);
         return;
@@ -506,6 +747,10 @@ function showIncidentModal(incidentId) {
     const statusProgress = document.getElementById('statusProgress');
     if (statusProgress) {
         statusProgress.innerHTML = createStatusProgress(status);
+    }
+    const statusCaptionEl = document.getElementById('statusProgressCaption');
+    if (statusCaptionEl) {
+        statusCaptionEl.textContent = getStatusProgressCaption(status);
     }
 
     // Update modal header with type icon
@@ -532,9 +777,13 @@ function showIncidentModal(incidentId) {
     updateHTML('modalStatus', `<span class="status-badge ${statusInfo.bgColor} ${statusInfo.textColor} ${statusInfo.borderColor} border"><i class="fas ${statusInfo.icon}"></i> ${statusInfo.text}</span>`);
     updateElement('modalLocation', incident.baranggay?.baranggay_name || 'Unknown Location');
     updateElement('modalCoordinates', `${safeToFixed(incident.latitude)}, ${safeToFixed(incident.longitude)}`);
+    const ag = incident.agency && typeof incident.agency === 'object' ? incident.agency : null;
+    updateElement('modalAgency', agencyDisplayName(incident) || '—');
+    updateElement('modalAgencyType', (ag && ag.agency_type) ? String(ag.agency_type) : '—');
+    updateElement('modalAgencyPhone', (ag && ag.phone_number) ? String(ag.phone_number) : '—');
     updateElement('modalSubmitted', formatDate(incident.created_at));
     updateElement('modalUpdated', formatDate(incident.updated_at));
-    updateElement('modalDescription', incident.description);
+    updateElement('modalDescription', incidentDescription(incident) || 'No description provided');
 
     // Initialize map if coordinates are valid
     if (!isNaN(lat) && !isNaN(lng)) {
@@ -573,7 +822,49 @@ function showIncidentModal(incidentId) {
             responseInfo.classList.remove('hidden');
             const responseDetails = document.getElementById('modalResponseDetails');
             if (responseDetails) {
-                responseDetails.textContent = 'This incident has been successfully resolved by our emergency response team.';
+                responseDetails.textContent = 'This incident has been marked resolved.';
+            }
+            const metaEl = document.getElementById('modalResolvedMeta');
+            const notesEl = document.getElementById('modalResolutionNotes');
+            const photoWrap = document.getElementById('modalResolutionPhotoWrap');
+            const photoEl = document.getElementById('modalResolutionPhoto');
+
+            const roleLabel = incident.resolved_by_role === 'agency'
+                ? 'Agency'
+                : (incident.resolved_by_role === 'barangay' ? 'Barangay' : 'Responder');
+            const resolvedAt = incident.resolved_at ? formatDate(incident.resolved_at) : '';
+
+            if (metaEl) {
+                const metaParts = [`Resolved by: ${roleLabel}`];
+                if (resolvedAt) {
+                    metaParts.push(`Completed: ${resolvedAt}`);
+                }
+                metaEl.textContent = metaParts.join(' · ');
+                metaEl.classList.remove('hidden');
+            }
+
+            if (notesEl) {
+                const notes = (incident.resolution_notes && String(incident.resolution_notes).trim()) ? String(incident.resolution_notes).trim() : '';
+                if (notes) {
+                    notesEl.textContent = notes;
+                    notesEl.classList.remove('hidden');
+                } else {
+                    notesEl.textContent = '';
+                    notesEl.classList.add('hidden');
+                }
+            }
+
+            if (photoWrap && photoEl) {
+                const proof = incident.resolution_photo && String(incident.resolution_photo).trim() ? String(incident.resolution_photo).trim() : '';
+                if (proof) {
+                    photoEl.src = proof;
+                    photoEl.onclick = () => previewImage(proof, [proof]);
+                    photoWrap.classList.remove('hidden');
+                } else {
+                    photoEl.removeAttribute('src');
+                    photoEl.onclick = null;
+                    photoWrap.classList.add('hidden');
+                }
             }
         } else {
             responseInfo.classList.add('hidden');
@@ -584,12 +875,12 @@ function showIncidentModal(incidentId) {
     const modal = document.getElementById('incidentModal');
     if (modal) {
         modal.classList.remove('hidden');
-        // Scroll to top of modal content
         const modalBody = modal.querySelector('.modal-body');
         if (modalBody) {
             modalBody.scrollTop = 0;
         }
     }
+    fillModalDetailedSummarySection(incident);
 }
 
 // Update statistics
@@ -623,9 +914,10 @@ function filterIncidents(filter = 'all', searchTerm = '') {
     if (searchTerm) {
         const term = searchTerm.toLowerCase();
         filtered = filtered.filter(incident => 
-            incident.description.toLowerCase().includes(term) ||
+            incidentDescription(incident).toLowerCase().includes(term) ||
             incident.incident_type.toLowerCase().includes(term) ||
-            (incident.baranggay?.baranggay_name.toLowerCase() || '').includes(term)
+            (incident.baranggay?.baranggay_name || '').toLowerCase().includes(term) ||
+            agencyDisplayName(incident).toLowerCase().includes(term)
         );
     }
 
